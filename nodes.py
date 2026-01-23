@@ -685,76 +685,93 @@ def extract_face_preserve_aspect(
     pad_color: Tuple[int, int, int] = (0, 0, 0)
 ) -> Tuple[np.ndarray, np.ndarray, dict]:
     """
-    Extract face region with margin, PRESERVING ASPECT RATIO.
-    Pads with black to make square if needed.
+    Extract face region with margin as a square crop, then resize to target_size.
+    Crops a square region centered on the face (no black padding).
     """
     h, w = image.shape[:2]
     x1, y1, x2, y2 = bbox
-    
+
     face_w = x2 - x1
     face_h = y2 - y1
-    
-    # Add margin
-    margin_w = int(face_w * margin_factor)
-    margin_h = int(face_h * margin_factor)
-    
-    x1_exp = max(0, x1 - margin_w)
-    y1_exp = max(0, y1 - margin_h)
-    x2_exp = min(w, x2 + margin_w)
-    y2_exp = min(h, y2 + margin_h)
-    
-    # Extract region
-    face_region = image[y1_exp:y2_exp, x1_exp:x2_exp].copy()
+
+    # Calculate face center
+    center_x = (x1 + x2) // 2
+    center_y = (y1 + y2) // 2
+
+    # Use the larger dimension to create a square, then add margin
+    face_size = max(face_w, face_h)
+    margin = int(face_size * margin_factor)
+    half_size = (face_size // 2) + margin
+
+    # Calculate square crop boundaries centered on face
+    x1_crop = center_x - half_size
+    x2_crop = center_x + half_size
+    y1_crop = center_y - half_size
+    y2_crop = center_y + half_size
+
+    # Handle boundary cases - shift the crop region if it goes outside the image
+    if x1_crop < 0:
+        x2_crop -= x1_crop
+        x1_crop = 0
+    if x2_crop > w:
+        x1_crop -= (x2_crop - w)
+        x2_crop = w
+    if y1_crop < 0:
+        y2_crop -= y1_crop
+        y1_crop = 0
+    if y2_crop > h:
+        y1_crop -= (y2_crop - h)
+        y2_crop = h
+
+    # Clamp to image boundaries (in case face is near corner)
+    x1_crop = max(0, x1_crop)
+    y1_crop = max(0, y1_crop)
+    x2_crop = min(w, x2_crop)
+    y2_crop = min(h, y2_crop)
+
+    # Extract the region
+    face_region = image[y1_crop:y2_crop, x1_crop:x2_crop].copy()
     region_h, region_w = face_region.shape[:2]
-    
-    # Calculate scale to fit in target_size while preserving aspect ratio
-    scale = target_size / max(region_w, region_h)
-    new_w = int(region_w * scale)
-    new_h = int(region_h * scale)
-    
-    # Resize preserving aspect ratio
-    face_resized = cv2.resize(face_region, (new_w, new_h), interpolation=cv2.INTER_LANCZOS4)
-    
-    # Create square canvas and center the face
-    canvas = np.full((target_size, target_size, 3), pad_color, dtype=np.uint8)
-    
-    # Calculate centering offsets
-    x_offset = (target_size - new_w) // 2
-    y_offset = (target_size - new_h) // 2
-    
-    # Place resized face on canvas
-    canvas[y_offset:y_offset + new_h, x_offset:x_offset + new_w] = face_resized
-    
-    # Create mask (elliptical, centered on the actual face)
+
+    # If region is not perfectly square (edge case), pad minimally
+    if region_w != region_h:
+        max_dim = max(region_w, region_h)
+        canvas = np.full((max_dim, max_dim, 3), pad_color, dtype=np.uint8)
+        x_off = (max_dim - region_w) // 2
+        y_off = (max_dim - region_h) // 2
+        canvas[y_off:y_off + region_h, x_off:x_off + region_w] = face_region
+        face_region = canvas
+
+    # Resize to target size
+    face_resized = cv2.resize(face_region, (target_size, target_size), interpolation=cv2.INTER_LANCZOS4)
+
+    # Create mask (elliptical, centered)
     mask = np.zeros((target_size, target_size), dtype=np.uint8)
-    
-    # Calculate ellipse parameters relative to the canvas
-    face_center_x = x_offset + new_w // 2
-    face_center_y = y_offset + new_h // 2
-    
-    # Scale the original face bbox to get ellipse axes
-    orig_face_w_scaled = int((face_w / region_w) * new_w)
-    orig_face_h_scaled = int((face_h / region_h) * new_h)
-    
-    axes = (orig_face_w_scaled // 2 + int(margin_factor * orig_face_w_scaled // 2),
-            orig_face_h_scaled // 2 + int(margin_factor * orig_face_h_scaled // 2))
-    
-    cv2.ellipse(mask, (face_center_x, face_center_y), axes, 0, 0, 360, 255, -1)
+    mask_center = target_size // 2
+
+    # Scale face dimensions to output size
+    scale = target_size / max(region_w, region_h)
+    face_w_scaled = int(face_w * scale)
+    face_h_scaled = int(face_h * scale)
+
+    axes = (face_w_scaled // 2 + int(margin_factor * face_w_scaled // 2),
+            face_h_scaled // 2 + int(margin_factor * face_h_scaled // 2))
+
+    cv2.ellipse(mask, (mask_center, mask_center), axes, 0, 0, 360, 255, -1)
     mask = cv2.GaussianBlur(mask, (21, 21), 11)
-    
+
     transform_info = {
         'original_bbox': bbox,
-        'expanded_bbox': [x1_exp, y1_exp, x2_exp, y2_exp],
+        'crop_bbox': [x1_crop, y1_crop, x2_crop, y2_crop],
         'source_size': (w, h),
         'region_size': (region_w, region_h),
-        'scaled_size': (new_w, new_h),
-        'offset': (x_offset, y_offset),
+        'target_size': target_size,
         'scale': scale,
         'margin_factor': margin_factor,
-        'aspect_ratio_preserved': True
+        'square_crop': True
     }
-    
-    return canvas, mask, transform_info
+
+    return face_resized, mask, transform_info
 
 
 def get_next_output_folder(base_path: Path, prefix: str = "face_extract") -> Path:
