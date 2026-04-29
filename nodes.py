@@ -1440,6 +1440,270 @@ class FaceExtractor:
         return (str(output_path), output_info, total_extracted, grid_tensor)
 
 
+class FolderFaceExtractor:
+    """
+    Extract faces from a folder of images.
+
+    Processes all images in a directory and extracts faces matching
+    the reference embedding.
+
+    BACKEND LICENSE INFO:
+    - facenet: Commercial OK (MIT License) - RECOMMENDED
+    - insightface: NON-COMMERCIAL USE ONLY
+    - mediapipe: Commercial OK (Apache 2.0)
+    - opencv_cascade: Commercial OK (BSD)
+    """
+
+    SUPPORTED_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tiff', '.tif'}
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        backends = FaceDetectorBackend.get_available_backends()
+        return {
+            "required": {
+                "reference_embedding": ("FACE_EMBEDDING",),
+                "folder_path": ("STRING", {"default": "", "multiline": False}),
+            },
+            "optional": {
+                "similarity_threshold": ("FLOAT", {"default": 0.6, "min": 0.3, "max": 0.95, "step": 0.05}),
+                "margin_factor": ("FLOAT", {"default": 0.4, "min": 0.1, "max": 1.0, "step": 0.05}),
+                "output_size": ("INT", {"default": 512, "min": 128, "max": 1024, "step": 64}),
+                "max_faces_per_image": ("INT", {"default": 1, "min": 1, "max": 10, "step": 1}),
+                "recursive": ("BOOLEAN", {"default": False}),
+                "output_prefix": ("STRING", {"default": "face_extract", "multiline": False}),
+                "save_debug_info": ("BOOLEAN", {"default": True}),
+                "detection_backend": (backends, {"default": backends[0]}),
+            }
+        }
+
+    RETURN_TYPES = ("STRING", "STRING", "INT", "IMAGE")
+    RETURN_NAMES = ("output_path", "output_info", "extracted_count", "preview_grid")
+    FUNCTION = "extract_faces_from_folder"
+    CATEGORY = "Face Extractor"
+    OUTPUT_NODE = True
+
+    def _get_image_files(self, folder_path: Path, recursive: bool) -> List[Path]:
+        """Get all supported image files from folder"""
+        image_files = []
+
+        if recursive:
+            for ext in self.SUPPORTED_EXTENSIONS:
+                image_files.extend(folder_path.rglob(f"*{ext}"))
+                image_files.extend(folder_path.rglob(f"*{ext.upper()}"))
+        else:
+            for ext in self.SUPPORTED_EXTENSIONS:
+                image_files.extend(folder_path.glob(f"*{ext}"))
+                image_files.extend(folder_path.glob(f"*{ext.upper()}"))
+
+        # Remove duplicates and sort
+        image_files = sorted(set(image_files))
+        return image_files
+
+    def extract_faces_from_folder(
+        self,
+        reference_embedding: dict,
+        folder_path: str,
+        similarity_threshold: float = 0.6,
+        margin_factor: float = 0.4,
+        output_size: int = 512,
+        max_faces_per_image: int = 1,
+        recursive: bool = False,
+        output_prefix: str = "face_extract",
+        save_debug_info: bool = True,
+        detection_backend: str = "facenet"
+    ):
+        folder = Path(folder_path)
+        if not folder.exists() or not folder.is_dir():
+            raise ValueError(f"Folder does not exist: {folder_path}")
+
+        # Get all image files
+        image_files = self._get_image_files(folder, recursive)
+        if not image_files:
+            raise ValueError(f"No supported images found in: {folder_path}")
+
+        print(f"[Face Extractor] Found {len(image_files)} images in folder")
+        if recursive:
+            print(f"[Face Extractor] (recursive search enabled)")
+
+        # Memory status
+        mem_info = get_system_memory_info()
+        gpu_info = get_gpu_memory_info()
+        print(f"[Face Extractor] RAM: {mem_info['available_gb']:.1f}GB free / {mem_info['total_gb']:.1f}GB")
+        if gpu_info.get('device_name'):
+            print(f"[Face Extractor] GPU: {gpu_info['device_name']} ({gpu_info['free_gb']:.1f}GB free)")
+
+        # Initialize detector
+        detector = FaceDetectorBackend.get_backend(backend=detection_backend)
+        ref_emb = reference_embedding['embedding']
+
+        # Setup output
+        output_base = Path(folder_paths.get_output_directory())
+        output_path = get_next_output_folder(output_base, output_prefix)
+
+        aligned_dir = output_path / "aligned"
+        masks_dir = output_path / "masks"
+        aligned_dir.mkdir(exist_ok=True)
+        masks_dir.mkdir(exist_ok=True)
+
+        extraction_log = []
+        preview_faces = []
+        total_extracted = 0
+        images_with_faces = 0
+
+        start_time = time.time()
+        pbar = comfy.utils.ProgressBar(len(image_files))
+
+        for img_idx, img_path in enumerate(image_files):
+            # Load image
+            img_bgr = cv2.imread(str(img_path))
+            if img_bgr is None:
+                print(f"[Face Extractor] Warning: Could not read {img_path.name}")
+                pbar.update(1)
+                continue
+
+            # Detect faces
+            faces = detector.detect_faces(img_bgr)
+
+            # Score and filter faces by similarity
+            scored_faces = []
+            for face in faces:
+                emb = face.get('embedding')
+                if emb is not None:
+                    sim = cosine_similarity(ref_emb, emb)
+                    if sim >= similarity_threshold:
+                        scored_faces.append((sim, face))
+
+            # Sort by similarity and take top matches
+            scored_faces.sort(key=lambda x: x[0], reverse=True)
+            selected_faces = scored_faces[:max_faces_per_image]
+
+            if selected_faces:
+                images_with_faces += 1
+
+            for face_idx, (sim_score, face) in enumerate(selected_faces):
+                face_img, mask, transform_info = extract_face_preserve_aspect(
+                    img_bgr,
+                    face['bbox'],
+                    margin_factor=margin_factor,
+                    target_size=output_size
+                )
+
+                face_rgb = cv2.cvtColor(face_img, cv2.COLOR_BGR2RGB)
+
+                if len(preview_faces) < 16:
+                    preview_faces.append(face_rgb.copy())
+
+                # Use source filename in output for traceability
+                source_stem = img_path.stem
+                face_filename = f"{source_stem}_{face_idx}.png"
+                mask_filename = f"{source_stem}_{face_idx}_mask.png"
+
+                cv2.imwrite(str(aligned_dir / face_filename), face_img)
+                cv2.imwrite(str(masks_dir / mask_filename), mask)
+
+                extraction_log.append({
+                    'source_file': str(img_path.name),
+                    'source_path': str(img_path),
+                    'face_idx': face_idx,
+                    'similarity': float(sim_score),
+                    'bbox': face['bbox'],
+                    'confidence': face['confidence'],
+                    'filename': face_filename
+                })
+
+                total_extracted += 1
+
+            pbar.update(1)
+
+            # Periodic memory cleanup
+            if (img_idx + 1) % 100 == 0:
+                clear_memory(clear_gpu=True)
+
+        elapsed_time = time.time() - start_time
+
+        # Save extraction log
+        if save_debug_info:
+            log_data = {
+                'timestamp': datetime.now().isoformat(),
+                'elapsed_seconds': elapsed_time,
+                'source_folder': str(folder_path),
+                'recursive': recursive,
+                'total_images': len(image_files),
+                'images_with_faces': images_with_faces,
+                'extracted_count': total_extracted,
+                'backend': detection_backend,
+                'backend_license': detector.LICENSE,
+                'settings': {
+                    'similarity_threshold': similarity_threshold,
+                    'margin_factor': margin_factor,
+                    'output_size': output_size,
+                    'max_faces_per_image': max_faces_per_image,
+                },
+                'extractions': extraction_log
+            }
+            with open(output_path / "extraction_log.json", 'w') as f:
+                json.dump(log_data, f, indent=2)
+
+        # Create preview grid
+        if preview_faces:
+            grid = create_preview_grid(preview_faces, grid_size=4, cell_size=64)
+            grid_tensor = torch.from_numpy(grid).float() / 255.0
+            grid_tensor = grid_tensor.unsqueeze(0)
+        else:
+            grid_tensor = torch.zeros(1, 256, 256, 3)
+
+        # Final cleanup
+        clear_memory(clear_gpu=True)
+
+        # Build output info
+        output_info_lines = [
+            f"═══════════════════════════════════════════",
+            f"FOLDER EXTRACTION COMPLETE",
+            f"═══════════════════════════════════════════",
+            f"",
+            f"📁 Source Folder:",
+            f"   {folder_path}",
+            f"   ({len(image_files)} images scanned)",
+            f"",
+            f"📁 Output Directory:",
+            f"   {output_path}",
+            f"",
+            f"📂 Aligned Faces:",
+            f"   {aligned_dir}",
+            f"   ({total_extracted} files)",
+            f"",
+            f"📂 Masks:",
+            f"   {masks_dir}",
+            f"   ({total_extracted} files)",
+            f"",
+            f"📊 Statistics:",
+            f"   Images with matching faces: {images_with_faces}/{len(image_files)}",
+            f"   Total faces extracted: {total_extracted}",
+            f"",
+            f"⏱️  Processing Time: {elapsed_time:.1f}s",
+            f"📊 Speed: {len(image_files)/max(elapsed_time,1):.1f} images/sec",
+            f"🔧 Backend: {detection_backend} ({detector.LICENSE})",
+            f"",
+        ]
+
+        if extraction_log:
+            output_info_lines.append("📄 Sample Files:")
+            for entry in extraction_log[:5]:
+                output_info_lines.append(f"   • {entry['filename']} (from {entry['source_file']}, sim: {entry['similarity']:.3f})")
+            if len(extraction_log) > 5:
+                output_info_lines.append(f"   ... and {len(extraction_log) - 5} more")
+
+        output_info_lines.append(f"═══════════════════════════════════════════")
+
+        output_info = "\n".join(output_info_lines)
+
+        print(f"[Face Extractor] ✓ Extracted {total_extracted} faces from {images_with_faces} images")
+        print(f"[Face Extractor] ✓ Output: {output_path}")
+        print(f"[Face Extractor] ✓ Time: {elapsed_time:.1f}s ({len(image_files)/max(elapsed_time,1):.1f} images/sec)")
+
+        return (str(output_path), output_info, total_extracted, grid_tensor)
+
+
 class FaceMatcher:
     """Compare two faces for similarity threshold tuning"""
     
@@ -1510,11 +1774,13 @@ class FaceMatcher:
 NODE_CLASS_MAPPINGS = {
     "FaceReferenceEmbedding": FaceReferenceEmbedding,
     "FaceExtractor": FaceExtractor,
+    "FolderFaceExtractor": FolderFaceExtractor,
     "FaceMatcher": FaceMatcher,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "FaceReferenceEmbedding": "Face Reference Embedding",
     "FaceExtractor": "Face Extractor",
+    "FolderFaceExtractor": "Folder Face Extractor",
     "FaceMatcher": "Face Matcher",
 }
